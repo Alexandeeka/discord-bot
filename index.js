@@ -17,7 +17,7 @@ const {
 const play = require('play-dl');
 
 const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
+const CLIENT_ID = process.env.CLIENT;
 const GUILD_ID = process.env.GUILD_ID;
 
 const client = new Client({
