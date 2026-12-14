@@ -1,5 +1,5 @@
 {
-  "name": "discord-bot",
+  "name": "texas-id-bot",
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
@@ -7,8 +7,12 @@
   },
   "dependencies": {
     "@discordjs/voice": "^0.17.0",
+    "@distube/ytdl-core": "^4.14.4",
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.5",
-    "play-dl": "^1.9.7"
+    "ffmpeg-static": "^5.2.0",
+    "libsodium-wrappers": "^0.7.15",
+    "play-dl": "^1.9.7",
+    "tweetnacl": "^1.0.3"
   }
 }
