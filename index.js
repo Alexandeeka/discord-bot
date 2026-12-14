@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const {
   Client,
   GatewayIntentBits,
@@ -6,6 +8,14 @@ const {
   REST,
   Routes,
   PermissionFlagsBits,
+  EmbedBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  Events,
 } = require('discord.js');
 const {
   joinVoiceChannel,
@@ -13,12 +23,59 @@ const {
   createAudioResource,
   AudioPlayerStatus,
   NoSubscriberBehavior,
+  getVoiceConnection,
 } = require('@discordjs/voice');
-const play = require('play-dl');
+const ytdl = require('@distube/ytdl-core');
+const ffmpegPath = require('ffmpeg-static');
+
+if (ffmpegPath && !process.env.FFMPEG_PATH) {
+  process.env.FFMPEG_PATH = ffmpegPath;
+}
 
 const TOKEN = process.env.DISCORD_TOKEN;
-const CLIENT_ID = process.env.CLIENT;
+const CLIENT_ID = process.env.CLIENT_ID || process.env.CLIENT;
 const GUILD_ID = process.env.GUILD_ID;
+const SEW_USER_ID = process.env.SEW_USER_ID || '';
+
+const DATA_FILE = path.join(__dirname, 'bot-data.json');
+
+function loadData() {
+  const defaultData = {
+    welcome: {},        // guildId -> { channelId, title, description, imageUrl, color }
+    goodbye: {},        // guildId -> { channelId, title, description, imageUrl, color }
+    inviteTracker: {},  // guildId -> { active, logChannelId, color }
+    inviteCounts: {},   // guildId -> { inviterId -> count }
+    reactionRoles: {},  // messageId -> { emoji, roleId, color }
+  };
+
+  try {
+    if (!fs.existsSync(DATA_FILE)) {
+      fs.writeFileSync(DATA_FILE, JSON.stringify(defaultData, null, 2));
+      return defaultData;
+    }
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return {
+      welcome: raw.welcome || {},
+      goodbye: raw.goodbye || {},
+      inviteTracker: raw.inviteTracker || {},
+      inviteCounts: raw.inviteCounts || {},
+      reactionRoles: raw.reactionRoles || {},
+    };
+  } catch (err) {
+    console.error('Gagal membaca bot-data.json, pakai data default:', err.message);
+    return defaultData;
+  }
+}
+
+const store = loadData();
+
+function saveData() {
+  try {
+    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2));
+  } catch (err) {
+    console.error('Gagal menyimpan bot-data.json:', err.message);
+  }
+}
 
 const client = new Client({
   intents: [
@@ -28,19 +85,59 @@ const client = new Client({
     GatewayIntentBits.GuildMembers,
     GatewayIntentBits.GuildMessageReactions,
     GatewayIntentBits.GuildVoiceStates,
-    GatewayIntentBits.GuildInvites, // Wajib untuk Invite Tracker
+    GatewayIntentBits.GuildInvites,
   ],
   partials: ['MESSAGE', 'CHANNEL', 'REACTION'],
 });
 
-// Penyimpanan di memori (reset saat restart/redeploy; pakai DB/JSON kalau mau permanen)
-const welcomeChannels = new Map(); // guildId -> channelId
-const goodbyeChannels = new Map(); // guildId -> channelId
-const reactionRoles = new Map(); // messageId -> { emoji, roleId }
 const inviteCache = new Map(); // guildId -> Map(code -> uses)
-const inviteCounts = new Map(); // guildId -> Map(inviterId -> totalInvites)
+const musicSessions = new Map(); // guildId -> { connection, player, title, guildId }
 
-// Helper sinkronisasi cache invite per guild
+function formatSewTag() {
+  return SEW_USER_ID ? `<@${SEW_USER_ID}>` : '@Sew [Owner]';
+}
+
+function getMaintenanceMessage() {
+  return `🛠️ **open control is under maintenance right now.** It will be back soon, thank you for your patience! > ${formatSewTag()}`;
+}
+
+function resolveColor(input, fallback = '#5865F2') {
+  if (!input || typeof input !== 'string') return fallback;
+  const trimmed = input.trim();
+  if (/^#?[0-9A-Fa-f]{6}$/.test(trimmed)) {
+    return trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+  }
+  return fallback;
+}
+
+function formatDuration(seconds) {
+  const sec = Number(seconds);
+  if (!Number.isFinite(sec) || sec <= 0) return 'Live';
+  const mins = Math.floor(sec / 60);
+  const rem = Math.floor(sec % 60);
+  return `${mins}:${String(rem).padStart(2, '0')}`;
+}
+
+function applyPlaceholders(text, member, inviterTag = 'Unknown', inviterTotal = 0) {
+  const guild = member.guild;
+  return text
+    .replaceAll('{user}', `${member}`)
+    .replaceAll('{username}', member.user.username)
+    .replaceAll('{server}', guild.name)
+    .replaceAll('{count}', `${guild.memberCount}`)
+    .replaceAll('{inviter}', inviterTag)
+    .replaceAll('{invites}', `${inviterTotal}`);
+}
+
+function applyImageIfValid(embed, imageUrl) {
+  if (!imageUrl) return embed;
+  const trimmed = imageUrl.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return embed.setImage(trimmed);
+  }
+  return embed;
+}
+
 async function cacheGuildInvites(guild) {
   try {
     const invites = await guild.invites.fetch();
@@ -52,7 +149,7 @@ async function cacheGuildInvites(guild) {
   }
 }
 
-// Definisi Slash Commands
+// Definisi Slash Commands (tanpa /stop)
 const commands = [
   new SlashCommandBuilder()
     .setName('reactionrole')
@@ -73,6 +170,9 @@ const commands = [
         .addRoleOption((opt) =>
           opt.setName('role').setDescription('Role yang diberikan').setRequired(true)
         )
+        .addStringOption((opt) =>
+          opt.setName('warna').setDescription('Warna hex embed (contoh: #5865F2 atau #2ECC71)')
+        )
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageRoles),
 
@@ -80,12 +180,7 @@ const commands = [
     .setName('welcome')
     .setDescription('Kelola pesan sambutan member baru')
     .addSubcommand((sub) =>
-      sub
-        .setName('set')
-        .setDescription('Atur channel welcome')
-        .addChannelOption((opt) =>
-          opt.setName('channel').setDescription('Channel tujuan welcome').setRequired(true)
-        )
+      sub.setName('set').setDescription('Buka form atur welcome message')
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
@@ -93,35 +188,60 @@ const commands = [
     .setName('goodbye')
     .setDescription('Kelola pesan perpisahan member keluar')
     .addSubcommand((sub) =>
-      sub
-        .setName('set')
-        .setDescription('Atur channel goodbye')
-        .addChannelOption((opt) =>
-          opt.setName('channel').setDescription('Channel tujuan goodbye').setRequired(true)
+      sub.setName('set').setDescription('Buka form atur goodbye message')
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
+
+  new SlashCommandBuilder()
+    .setName('invite')
+    .setDescription('Kelola invite tracker')
+    .addSubcommandGroup((group) =>
+      group
+        .setName('tracker')
+        .setDescription('Atur status invite tracker')
+        .addSubcommand((sub) =>
+          sub
+            .setName('status')
+            .setDescription('Aktifkan atau nonaktifkan invite tracker')
+            .addStringOption((opt) =>
+              opt
+                .setName('state')
+                .setDescription('Pilih status tracker')
+                .setRequired(true)
+                .addChoices(
+                  { name: 'active', value: 'active' },
+                  { name: 'deactivate', value: 'deactivate' }
+                )
+            )
+            .addChannelOption((opt) =>
+              opt
+                .setName('channel')
+                .setDescription('Channel log join card (opsional)')
+            )
+            .addStringOption((opt) =>
+              opt.setName('warna').setDescription('Warna hex embed tracker (contoh: #5865F2)')
+            )
         )
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
   new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Putar lagu dari judul atau link YouTube')
+    .setDescription('Putar lagu dari link atau judul YouTube')
     .addStringOption((opt) =>
       opt
         .setName('lagu')
-        .setDescription('Masukkan judul lagu atau link YouTube')
+        .setDescription('Masukkan link YouTube atau judul lagu')
         .setRequired(true)
     ),
 
   new SlashCommandBuilder()
-    .setName('invites')
-    .setDescription('Cek jumlah invite member')
-    .addUserOption((opt) =>
-      opt.setName('user').setDescription('Target member (opsional)')
-    ),
+    .setName('controls')
+    .setDescription('Buka panel kontrol musik'),
 ].map((c) => c.toJSON());
 
 // Registrasi Slash Commands + Cache Invite saat Ready
-client.once('ready', async () => {
+client.once(Events.ClientReady, async (readyClient) => {
   const rest = new REST({ version: '10' }).setToken(TOKEN);
 
   try {
@@ -141,24 +261,112 @@ client.once('ready', async () => {
     console.error('Gagal mendaftarkan slash commands:', err);
   }
 
-  for (const [, guild] of client.guilds.cache) {
+  for (const [, guild] of readyClient.guilds.cache) {
     await cacheGuildInvites(guild);
   }
 
-  console.log(`Bot online sebagai ${client.user.tag}`);
+  console.log(`Bot online sebagai ${readyClient.user.tag}`);
 });
 
-// Perbarui cache invite kalau ada invite baru dibuat/dihapus
-client.on('inviteCreate', async (invite) => {
+client.on(Events.InviteCreate, async (invite) => {
   if (invite.guild) await cacheGuildInvites(invite.guild);
 });
 
-client.on('inviteDelete', async (invite) => {
+client.on(Events.InviteDelete, async (invite) => {
   if (invite.guild) await cacheGuildInvites(invite.guild);
 });
 
-// Handler Slash Commands
-client.on('interactionCreate', async (interaction) => {
+// Handler Slash Commands, Modal & Button
+client.on(Events.InteractionCreate, async (interaction) => {
+  // Tombol Open Controls -> Maintenance dengan tag Sew
+  if (interaction.isButton() && interaction.customId === 'open_controls_btn') {
+    return interaction.reply({
+      content: getMaintenanceMessage(),
+    });
+  }
+
+  // Tombol kontrol visual di kartu musik
+  if (interaction.isButton() && interaction.customId.startsWith('music_')) {
+    const session = musicSessions.get(interaction.guildId);
+    if (!session) {
+      return interaction.reply({
+        content: 'Tidak ada lagu yang sedang berjalan.',
+        ephemeral: true,
+      });
+    }
+
+    if (interaction.customId === 'music_toggle') {
+      if (session.player.state.status === AudioPlayerStatus.Paused) {
+        session.player.unpause();
+        return interaction.reply({ content: '▶️ Musik dilanjutkan.', ephemeral: true });
+      }
+      session.player.pause();
+      return interaction.reply({ content: '⏸️ Musik dijeda.', ephemeral: true });
+    }
+
+    if (interaction.customId === 'music_clear') {
+      session.player.stop(true);
+      session.connection.destroy();
+      musicSessions.delete(interaction.guildId);
+      return interaction.reply({ content: '⏹️ Pemutaran dihentikan.', ephemeral: true });
+    }
+
+    return interaction.reply({
+      content: 'Mode antrean/navigasi cepat sedang disederhanakan.',
+      ephemeral: true,
+    });
+  }
+
+  if (interaction.isModalSubmit()) {
+    if (interaction.customId === 'modal_welcome_set') {
+      const channelInput = interaction.fields.getTextInputValue('wc_channel').replace(/[<#>]/g, '').trim();
+      const title = interaction.fields.getTextInputValue('wc_title').trim() || 'WELCOME';
+      const description =
+        interaction.fields.getTextInputValue('wc_desc').trim() || 'Hello {user}, Welcome to {server}!';
+      const imageUrl = interaction.fields.getTextInputValue('wc_image').trim();
+      const color = resolveColor(interaction.fields.getTextInputValue('wc_color'), '#5865F2');
+
+      const targetChannelId = channelInput || interaction.channelId;
+      store.welcome[interaction.guildId] = {
+        channelId: targetChannelId,
+        title,
+        description,
+        imageUrl,
+        color,
+      };
+      saveData();
+
+      return interaction.reply({
+        content: `Welcome message tersimpan untuk <#${targetChannelId}> (warna \`${color}\`).`,
+        ephemeral: true,
+      });
+    }
+
+    if (interaction.customId === 'modal_goodbye_set') {
+      const channelInput = interaction.fields.getTextInputValue('gb_channel').replace(/[<#>]/g, '').trim();
+      const title = interaction.fields.getTextInputValue('gb_title').trim() || 'GOODBYE';
+      const description =
+        interaction.fields.getTextInputValue('gb_desc').trim() || 'Goodbye {user}!';
+      const imageUrl = interaction.fields.getTextInputValue('gb_image').trim();
+      const color = resolveColor(interaction.fields.getTextInputValue('gb_color'), '#ED4245');
+
+      const targetChannelId = channelInput || interaction.channelId;
+      store.goodbye[interaction.guildId] = {
+        channelId: targetChannelId,
+        title,
+        description,
+        imageUrl,
+        color,
+      };
+      saveData();
+
+      return interaction.reply({
+        content: `Goodbye message tersimpan untuk <#${targetChannelId}> (warna \`${color}\`).`,
+        ephemeral: true,
+      });
+    }
+  }
+
   if (!interaction.isChatInputCommand()) return;
 
   // /reactionrole make
@@ -167,13 +375,24 @@ client.on('interactionCreate', async (interaction) => {
     if (sub === 'make') {
       const channel = interaction.options.getChannel('channel', true);
       const pesan = interaction.options.getString('pesan', true);
-      const emoji = interaction.options.getString('emoji', true);
+      const emoji = interaction.options.getString('emoji', true).trim();
       const role = interaction.options.getRole('role', true);
+      const color = resolveColor(interaction.options.getString('warna'), '#5865F2');
 
       try {
-        const msg = await channel.send(pesan);
+        const embed = new EmbedBuilder()
+          .setColor(color)
+          .setTitle('ROLE VERIFICATION')
+          .setDescription(
+            pesan.includes('{roles}')
+              ? pesan.replaceAll('{roles}', `<@&${role.id}>`)
+              : `${pesan} ${emoji} <@&${role.id}>`
+          );
+
+        const msg = await channel.send({ embeds: [embed] });
         await msg.react(emoji);
-        reactionRoles.set(msg.id, { emoji, roleId: role.id });
+        store.reactionRoles[msg.id] = { emoji, roleId: role.id, color };
+        saveData();
 
         await interaction.reply({
           content: `Reaction role dibuat di ${channel} (${emoji} → **${role.name}**).`,
@@ -191,45 +410,169 @@ client.on('interactionCreate', async (interaction) => {
 
   // /welcome set
   if (interaction.commandName === 'welcome') {
-    const sub = interaction.options.getSubcommand();
-    if (sub === 'set') {
-      const channel = interaction.options.getChannel('channel', true);
-      welcomeChannels.set(interaction.guildId, channel.id);
-      await interaction.reply({
-        content: `Channel welcome disetel ke ${channel}.`,
-        ephemeral: true,
-      });
-    }
+    const existing = store.welcome[interaction.guildId];
+    const modal = new ModalBuilder()
+      .setCustomId('modal_welcome_set')
+      .setTitle('Welcome message');
+
+    const channelInput = new TextInputBuilder()
+      .setCustomId('wc_channel')
+      .setLabel('Channel ID (kosongkan = channel ini)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.channelId || interaction.channelId);
+
+    const titleInput = new TextInputBuilder()
+      .setCustomId('wc_title')
+      .setLabel('Embed title')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setValue(existing?.title || 'WELCOME');
+
+    const descInput = new TextInputBuilder()
+      .setCustomId('wc_desc')
+      .setLabel('Description ({user}, {server}, {count})')
+      .setStyle(TextInputStyle.Paragraph)
+      .setRequired(true)
+      .setValue(existing?.description || 'Hello {user}, Welcome to {server}!');
+
+    const imageInput = new TextInputBuilder()
+      .setCustomId('wc_image')
+      .setLabel('Banner image URL (opsional)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.imageUrl || '');
+
+    const colorInput = new TextInputBuilder()
+      .setCustomId('wc_color')
+      .setLabel('Embed color hex (contoh: #5865F2)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.color || '#5865F2');
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(channelInput),
+      new ActionRowBuilder().addComponents(titleInput),
+      new ActionRowBuilder().addComponents(descInput),
+      new ActionRowBuilder().addComponents(imageInput),
+      new ActionRowBuilder().addComponents(colorInput)
+    );
+
+    return interaction.showModal(modal);
   }
 
   // /goodbye set
   if (interaction.commandName === 'goodbye') {
+    const existing = store.goodbye[interaction.guildId];
+    const modal = new ModalBuilder()
+      .setCustomId('modal_goodbye_set')
+      .setTitle('Goodbye message');
+
+    const channelInput = new TextInputBuilder()
+      .setCustomId('gb_channel')
+      .setLabel('Channel ID (kosongkan = channel ini)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.channelId || interaction.channelId);
+
+    const titleInput = new TextInputBuilder()
+      .setCustomId('gb_title')
+      .setLabel('Embed title')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setValue(existing?.title || 'GOODBYE');
+
+    const descInput = new TextInputBuilder()
+      .setCustomId('gb_desc')
+      .setLabel('Description ({user}, {server}, {count})')
+      .setStyle(TextInputStyle.Paragraph)
+      .setRequired(true)
+      .setValue(existing?.description || 'Goodbye {user}!');
+
+    const imageInput = new TextInputBuilder()
+      .setCustomId('gb_image')
+      .setLabel('Banner image URL (opsional)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.imageUrl || '');
+
+    const colorInput = new TextInputBuilder()
+      .setCustomId('gb_color')
+      .setLabel('Embed color hex (contoh: #ED4245)')
+      .setStyle(TextInputStyle.Short)
+      .setRequired(false)
+      .setValue(existing?.color || '#ED4245');
+
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(channelInput),
+      new ActionRowBuilder().addComponents(titleInput),
+      new ActionRowBuilder().addComponents(descInput),
+      new ActionRowBuilder().addComponents(imageInput),
+      new ActionRowBuilder().addComponents(colorInput)
+    );
+
+    return interaction.showModal(modal);
+  }
+
+  // /invite tracker status <active|deactivate>
+  if (interaction.commandName === 'invite') {
     const sub = interaction.options.getSubcommand();
-    if (sub === 'set') {
-      const channel = interaction.options.getChannel('channel', true);
-      goodbyeChannels.set(interaction.guildId, channel.id);
-      await interaction.reply({
-        content: `Channel goodbye disetel ke ${channel}.`,
+    if (sub === 'status') {
+      const state = interaction.options.getString('state', true);
+      const pickedChannel = interaction.options.getChannel('channel');
+      const color = resolveColor(
+        interaction.options.getString('warna'),
+        store.inviteTracker[interaction.guildId]?.color || '#5865F2'
+      );
+      const prev = store.inviteTracker[interaction.guildId] || {
+        active: false,
+        logChannelId: store.welcome[interaction.guildId]?.channelId || interaction.channelId,
+      };
+
+      const isActive = state === 'active';
+      const logChannelId = pickedChannel?.id || prev.logChannelId || interaction.channelId;
+
+      store.inviteTracker[interaction.guildId] = {
+        active: isActive,
+        logChannelId,
+        color,
+      };
+      saveData();
+
+      if (isActive && interaction.guild) {
+        await cacheGuildInvites(interaction.guild);
+      }
+
+      return interaction.reply({
+        content: `Invite tracker sekarang **${isActive ? 'active' : 'deactivate'}** (Log channel: <#${logChannelId}>).`,
         ephemeral: true,
       });
     }
   }
 
-  // /play (judul lagu atau link YouTube)
+  // /controls
+  if (interaction.commandName === 'controls') {
+    return interaction.reply({
+      content: getMaintenanceMessage(),
+    });
+  }
+
+  // /play -> tampilan gaya Green Bot
   if (interaction.commandName === 'play') {
     const query = interaction.options.getString('lagu', true).trim();
     const voiceChannel = interaction.member?.voice?.channel;
 
-    if (!query) {
+    if (!voiceChannel) {
       return interaction.reply({
-        content: 'Kamu harus mengisi judul lagu atau link YouTube!',
+        content: 'Kamu harus masuk ke voice channel dulu.',
         ephemeral: true,
       });
     }
 
-    if (!voiceChannel) {
+    const botPerms = voiceChannel.permissionsFor(interaction.guild.members.me);
+    if (!botPerms?.has(PermissionFlagsBits.Connect) || !botPerms?.has(PermissionFlagsBits.Speak)) {
       return interaction.reply({
-        content: 'Masuk ke voice channel dulu sebelum pakai `/play`!',
+        content: 'Bot tidak punya izin **Connect** atau **Speak** di voice channel tersebut.',
         ephemeral: true,
       });
     }
@@ -237,21 +580,34 @@ client.on('interactionCreate', async (interaction) => {
     await interaction.deferReply();
 
     try {
-      let videoUrl;
-      let title;
+      let videoUrl = query;
+      let title = query;
+      let author = interaction.user.displayName || interaction.user.username;
+      let durationText = '—';
+      let thumbnailUrl = null;
 
-      const isYtLink = play.yt_validate(query) === 'video';
-      if (isYtLink) {
-        const info = await play.video_info(query);
-        videoUrl = info.video_details.url;
-        title = info.video_details.title;
+      if (ytdl.validateURL(query)) {
+        const info = await ytdl.getBasicInfo(query);
+        videoUrl = info.videoDetails.video_url;
+        title = info.videoDetails.title;
+        author = info.videoDetails.author?.name || author;
+        durationText = formatDuration(info.videoDetails.lengthSeconds);
+        thumbnailUrl = info.videoDetails.thumbnails?.at(-1)?.url || null;
       } else {
-        const searched = await play.search(query, { limit: 1 });
-        if (!searched.length) {
+        const searchRes = await fetch(
+          `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`
+        );
+        const html = await searchRes.text();
+        const match = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+        if (!match) {
           return interaction.editReply(`Lagu **"${query}"** tidak ditemukan.`);
         }
-        videoUrl = searched[0].url;
-        title = searched[0].title;
+        videoUrl = `https://www.youtube.com/watch?v=${match[1]}`;
+        const info = await ytdl.getBasicInfo(videoUrl);
+        title = info.videoDetails.title;
+        author = info.videoDetails.author?.name || author;
+        durationText = formatDuration(info.videoDetails.lengthSeconds);
+        thumbnailUrl = info.videoDetails.thumbnails?.at(-1)?.url || null;
       }
 
       const connection = joinVoiceChannel({
@@ -260,11 +616,17 @@ client.on('interactionCreate', async (interaction) => {
         adapterCreator: interaction.guild.voiceAdapterCreator,
       });
 
-      const stream = await play.stream(videoUrl);
-      const resource = createAudioResource(stream.stream, {
-        inputType: stream.type,
+      const audioStream = ytdl(videoUrl, {
+        filter: 'audioonly',
+        quality: 'highestaudio',
+        highWaterMark: 1 << 25,
       });
 
+      audioStream.on('error', (streamErr) => {
+        console.error('YTDL stream error:', streamErr);
+      });
+
+      const resource = createAudioResource(audioStream);
       const player = createAudioPlayer({
         behaviors: {
           noSubscriber: NoSubscriberBehavior.Pause,
@@ -273,88 +635,176 @@ client.on('interactionCreate', async (interaction) => {
 
       player.play(resource);
       connection.subscribe(player);
+      musicSessions.set(interaction.guildId, {
+        connection,
+        player,
+        title,
+        guildId: interaction.guildId,
+      });
 
       player.on(AudioPlayerStatus.Idle, () => {
+        musicSessions.delete(interaction.guildId);
         connection.destroy();
       });
 
-      player.on('error', (err) => {
-        console.error('Audio player error:', err);
+      player.on('error', (playerErr) => {
+        console.error('Audio player error:', playerErr);
+        musicSessions.delete(interaction.guildId);
         connection.destroy();
       });
 
-      await interaction.editReply(`Memutar: **${title}** di **${voiceChannel.name}**`);
+      const addedEmbed = new EmbedBuilder()
+        .setColor('#2ECC71')
+        .setDescription(`Added **${title}** • starts now`);
+
+      const nowPlayingEmbed = new EmbedBuilder()
+        .setColor('#2B2D31')
+        .setDescription(
+          `Added by ${interaction.user}\n` +
+            `**${title}**\n` +
+            `${author} • \`${durationText}\`\n\n` +
+            `Up next: — • Autoplay on`
+        );
+
+      if (thumbnailUrl) {
+        nowPlayingEmbed.setThumbnail(thumbnailUrl);
+      }
+
+      const controlRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId('music_prev')
+          .setLabel('⏮')
+          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+          .setCustomId('music_toggle')
+          .setLabel('⏯')
+          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+          .setCustomId('music_next')
+          .setLabel('⏭')
+          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+          .setCustomId('music_clear')
+          .setLabel('⏹')
+          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
+          .setCustomId('music_shuffle')
+          .setLabel('🔀')
+          .setStyle(ButtonStyle.Secondary)
+      );
+
+      const openControlsRow = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId('open_controls_btn')
+          .setLabel('Open controls')
+          .setStyle(ButtonStyle.Secondary)
+      );
+
+      await interaction.editReply({
+        embeds: [addedEmbed, nowPlayingEmbed],
+        components: [controlRow, openControlsRow],
+      });
     } catch (err) {
       console.error('Gagal memutar lagu:', err);
       await interaction.editReply(
-        'Gagal memutar lagu. Pastikan link/judul valid dan bot punya izin masuk voice channel.'
+        `Gagal memutar lagu (\`${err.message || 'stream error'}\`). Pastikan link/judul valid dan bot punya izin masuk voice channel.`
       );
     }
-  }
-
-  // /invites
-  if (interaction.commandName === 'invites') {
-    const targetUser = interaction.options.getUser('user') || interaction.user;
-    const guildMap = inviteCounts.get(interaction.guildId) || new Map();
-    const total = guildMap.get(targetUser.id) || 0;
-    await interaction.reply(`${targetUser} memiliki **${total}** invite tercatat.`);
   }
 });
 
 // Member Join -> Welcome + Invite Tracker
-client.on('guildMemberAdd', async (member) => {
-  let inviterText = '';
+client.on(Events.GuildMemberAdd, async (member) => {
+  let inviterTag = 'Unknown';
+  let nextCount = 0;
+  const trackerCfg = store.inviteTracker[member.guild.id];
 
-  try {
-    const oldInvites = inviteCache.get(member.guild.id) || new Map();
-    const newInvites = await member.guild.invites.fetch();
+  if (trackerCfg?.active) {
+    try {
+      const oldInvites = inviteCache.get(member.guild.id) || new Map();
+      const newInvites = await member.guild.invites.fetch();
 
-    const usedInvite = newInvites.find(
-      (inv) => (inv.uses || 0) > (oldInvites.get(inv.code) || 0)
-    );
+      const usedInvite = newInvites.find(
+        (inv) => (inv.uses || 0) > (oldInvites.get(inv.code) || 0)
+      );
 
-    const updatedMap = new Map();
-    newInvites.forEach((inv) => updatedMap.set(inv.code, inv.uses || 0));
-    inviteCache.set(member.guild.id, updatedMap);
+      const updatedMap = new Map();
+      newInvites.forEach((inv) => updatedMap.set(inv.code, inv.uses || 0));
+      inviteCache.set(member.guild.id, updatedMap);
 
-    if (usedInvite?.inviter) {
-      const guildCounts = inviteCounts.get(member.guild.id) || new Map();
-      const nextCount = (guildCounts.get(usedInvite.inviter.id) || 0) + 1;
-      guildCounts.set(usedInvite.inviter.id, nextCount);
-      inviteCounts.set(member.guild.id, guildCounts);
+      if (usedInvite?.inviter) {
+        inviterTag = usedInvite.inviter.tag;
+        if (!store.inviteCounts[member.guild.id]) {
+          store.inviteCounts[member.guild.id] = {};
+        }
+        nextCount = (store.inviteCounts[member.guild.id][usedInvite.inviter.id] || 0) + 1;
+        store.inviteCounts[member.guild.id][usedInvite.inviter.id] = nextCount;
+        saveData();
+      }
 
-      inviterText = ` Diundang oleh **${usedInvite.inviter.tag}** (total **${nextCount}** invite).`;
+      if (trackerCfg.logChannelId) {
+        const logCh = member.guild.channels.cache.get(trackerCfg.logChannelId);
+        if (logCh?.isTextBased()) {
+          const trackerEmbed = new EmbedBuilder()
+            .setColor(resolveColor(trackerCfg.color, '#5865F2'))
+            .setTitle('INVITE TRACKER')
+            .setDescription(
+              `◆─◇──◆\n` +
+                `➤ **Member:** ${member}\n` +
+                `➤ **Invite By:** ${inviterTag}\n` +
+                `➤ **Total Invite:** ${nextCount}\n` +
+                `➤ **Total Member:** ${member.guild.memberCount}`
+            );
+          await logCh.send({ embeds: [trackerEmbed] }).catch(console.error);
+        }
+      }
+    } catch (err) {
+      console.error('Invite tracker error:', err.message);
     }
-  } catch (err) {
-    console.error('Invite tracker error:', err.message);
   }
 
-  const welcomeId = welcomeChannels.get(member.guild.id);
-  if (welcomeId) {
-    const ch = member.guild.channels.cache.get(welcomeId);
-    if (ch) {
-      ch.send(
-        `Selamat datang di **${member.guild.name}**, ${member}!${inviterText}`
-      ).catch(console.error);
+  const wc = store.welcome[member.guild.id];
+  if (wc?.channelId) {
+    const ch = member.guild.channels.cache.get(wc.channelId);
+    if (ch?.isTextBased()) {
+      const embed = new EmbedBuilder()
+        .setColor(resolveColor(wc.color, '#5865F2'))
+        .setTitle(wc.title)
+        .setDescription(applyPlaceholders(wc.description, member, inviterTag, nextCount));
+
+      applyImageIfValid(embed, wc.imageUrl);
+
+      await ch.send({
+        content: `${member}`,
+        embeds: [embed],
+      }).catch(console.error);
     }
   }
 });
 
 // Member Leave -> Goodbye
-client.on('guildMemberRemove', async (member) => {
-  const goodbyeId = goodbyeChannels.get(member.guild.id);
-  if (!goodbyeId) return;
+client.on(Events.GuildMemberRemove, async (member) => {
+  const gb = store.goodbye[member.guild.id];
+  if (!gb?.channelId) return;
 
-  const ch = member.guild.channels.cache.get(goodbyeId);
-  if (ch) {
-    ch.send(`Sampai jumpa, **${member.user?.tag || member.id}** telah keluar dari **${member.guild.name}**.`).catch(
-      console.error
-    );
+  const ch = member.guild.channels.cache.get(gb.channelId);
+  if (ch?.isTextBased()) {
+    const embed = new EmbedBuilder()
+      .setColor(resolveColor(gb.color, '#ED4245'))
+      .setTitle(gb.title)
+      .setDescription(applyPlaceholders(gb.description, member));
+
+    applyImageIfValid(embed, gb.imageUrl);
+
+    await ch.send({
+      content: `${member}`,
+      embeds: [embed],
+    }).catch(console.error);
   }
 });
 
 // Reaction Add -> Beri Role
-client.on('messageReactionAdd', async (reaction, user) => {
+client.on(Events.MessageReactionAdd, async (reaction, user) => {
   if (user.bot) return;
   if (reaction.partial) {
     try {
@@ -364,7 +814,7 @@ client.on('messageReactionAdd', async (reaction, user) => {
     }
   }
 
-  const cfg = reactionRoles.get(reaction.message.id);
+  const cfg = store.reactionRoles[reaction.message.id];
   if (!cfg) return;
 
   const fullEmoji = reaction.emoji.id
