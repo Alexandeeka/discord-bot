@@ -25,7 +25,6 @@ const {
   createAudioResource,
   AudioPlayerStatus,
   NoSubscriberBehavior,
-  getVoiceConnection,
 } = require('@discordjs/voice');
 const ytdl = require('@distube/ytdl-core');
 const play = require('play-dl');
@@ -45,11 +44,11 @@ const DATA_FILE = path.join(__dirname, 'bot-data.json');
 
 function loadData() {
   const defaultData = {
-    welcome: {},        // guildId -> { channelId, title, description, imageUrl, color }
-    goodbye: {},        // guildId -> { channelId, title, description, imageUrl, color }
-    inviteTracker: {},  // guildId -> { active, logChannelId, color, borderStyle, arrowStyle }
-    inviteCounts: {},   // guildId -> { inviterId -> count }
-    reactionRoles: {},  // messageId -> { emoji, roleId, color }
+    welcome: {},
+    goodbye: {},
+    inviteTracker: {},
+    inviteCounts: {},
+    reactionRoles: {},
   };
 
   try {
@@ -94,9 +93,9 @@ const client = new Client({
   partials: ['MESSAGE', 'CHANNEL', 'REACTION'],
 });
 
-const inviteCache = new Map();       // guildId -> Map(code -> uses)
-const musicSessions = new Map();     // guildId -> { connection, player, title }
-const pendingChannelPick = new Map();// `${userId}:${type}` -> channelId
+const inviteCache = new Map();        // guildId -> Map(code -> { uses, inviter })
+const musicSessions = new Map();      // guildId -> { connection, player, title }
+const pendingChannelPick = new Map(); // `${userId}:${type}` -> channelId
 
 const BORDERS = {
   diamond: '◆─◇──◆',
@@ -120,6 +119,17 @@ const ARROWS = {
   triangle: '▸',
   dot: '•',
 };
+
+const INFO_KEYS = [
+  'member',
+  'invite_by',
+  'total_invite',
+  'total_member',
+  'account_age',
+  'inviter_rank',
+  'invite_code',
+  'link_uses',
+];
 
 function formatSewTag() {
   return SEW_USER_ID ? `<@${SEW_USER_ID}>` : '@Sew [Owner]';
@@ -146,6 +156,21 @@ function formatDuration(seconds) {
   return `${mins}:${String(rem).padStart(2, '0')}`;
 }
 
+function formatAccountAge(createdTimestamp) {
+  const diffMs = Math.max(0, Date.now() - createdTimestamp);
+  const days = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+  if (days < 30) return `${days} hari (< 1 bulan)`;
+  const months = Math.floor(days / 30);
+  return `${months} bulan (${days} hari)`;
+}
+
+function getInviterRank(guild, inviterId) {
+  const guildCounts = store.inviteCounts[guild.id] || {};
+  const entries = Object.entries(guildCounts).sort((a, b) => b[1] - a[1]);
+  const idx = entries.findIndex(([id]) => id === inviterId);
+  return idx === -1 ? 'Unranked' : `#${idx + 1}`;
+}
+
 function applyPlaceholders(text, member, inviterTag = 'Unknown', inviterTotal = 0) {
   const guild = member.guild;
   return text
@@ -166,16 +191,49 @@ function applyImageIfValid(embed, imageUrl) {
   return embed;
 }
 
-function buildInviteCardEmbed(cfg, member, inviterTag, totalInvites) {
+function parseInfoSelection(rawInfoString) {
+  if (!rawInfoString || !rawInfoString.trim()) {
+    return ['member', 'invite_by', 'total_invite', 'total_member'];
+  }
+  const parts = rawInfoString
+    .split(',')
+    .map((s) => s.trim().toLowerCase().replace(/\s+/g, '_'))
+    .filter((k) => INFO_KEYS.includes(k));
+
+  const unique = [...new Set(parts)].slice(0, 5);
+  return unique.length ? unique : ['member', 'invite_by', 'total_invite', 'total_member'];
+}
+
+function buildInviteCardEmbed(cfg, member, meta = {}) {
   const borderLine = BORDERS[cfg.borderStyle] ?? BORDERS.diamond;
   const arrow = ARROWS[cfg.arrowStyle] ?? ARROWS.arrow;
+  const selectedInfo = Array.isArray(cfg.infoShow) && cfg.infoShow.length
+    ? cfg.infoShow.slice(0, 5)
+    : ['member', 'invite_by', 'total_invite', 'total_member'];
+
+  const inviterMention = meta.inviterId ? `<@${meta.inviterId}>` : meta.inviterTag || 'Unknown';
+  const totalInvites = meta.totalInvites ?? 0;
+  const inviteCode = meta.inviteCode || 'Direct / Unknown';
+  const linkUses = meta.linkUses ?? 0;
+  const inviterRank = meta.inviterRank || 'Unranked';
+  const accountAge = formatAccountAge(member.user.createdTimestamp);
+
+  const infoMap = {
+    member: `${arrow} **Member:** ${member}`,
+    invite_by: `${arrow} **Invite By:** ${inviterMention}`,
+    total_invite: `${arrow} **Total Invite:** ${totalInvites}`,
+    total_member: `${arrow} **Total Member:** ${member.guild.memberCount}`,
+    account_age: `${arrow} **Account Age:** ${accountAge}`,
+    inviter_rank: `${arrow} **Inviter Rank:** ${inviterRank}`,
+    invite_code: `${arrow} **Invite Code:** \`${inviteCode}\``,
+    link_uses: `${arrow} **Link Uses:** ${linkUses}`,
+  };
 
   const lines = [];
   if (borderLine) lines.push(borderLine);
-  lines.push(`${arrow} **Member:** ${member}`);
-  lines.push(`${arrow} **Invite By:** ${inviterTag}`);
-  lines.push(`${arrow} **Total Invite:** ${totalInvites}`);
-  lines.push(`${arrow} **Total Member:** ${member.guild.memberCount}`);
+  for (const key of selectedInfo) {
+    if (infoMap[key]) lines.push(infoMap[key]);
+  }
 
   return new EmbedBuilder()
     .setColor(resolveColor(cfg.color, '#5865F2'))
@@ -187,7 +245,12 @@ async function cacheGuildInvites(guild) {
   try {
     const invites = await guild.invites.fetch();
     const map = new Map();
-    invites.forEach((inv) => map.set(inv.code, inv.uses || 0));
+    invites.forEach((inv) =>
+      map.set(inv.code, {
+        uses: inv.uses || 0,
+        inviter: inv.inviter || null,
+      })
+    );
     inviteCache.set(guild.id, map);
   } catch (err) {
     console.error(`Gagal fetch invites di ${guild.name}:`, err.message);
@@ -212,7 +275,7 @@ function getYtdlAgent() {
   return cookies.length ? ytdl.createAgent(cookies) : undefined;
 }
 
-// Definisi Slash Commands (tanpa /stop dan tanpa /controls)
+// Definisi Slash Commands
 const commands = [
   new SlashCommandBuilder()
     .setName('reactionrole')
@@ -225,7 +288,10 @@ const commands = [
           opt.setName('channel').setDescription('Channel tujuan').setRequired(true)
         )
         .addStringOption((opt) =>
-          opt.setName('pesan').setDescription('Isi pesan').setRequired(true)
+          opt.setName('title').setDescription('Judul embed').setRequired(true)
+        )
+        .addStringOption((opt) =>
+          opt.setName('description').setDescription('Deskripsi embed').setRequired(true)
         )
         .addStringOption((opt) =>
           opt.setName('emoji').setDescription('Emoji (contoh: ✅)').setRequired(true)
@@ -262,7 +328,7 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild),
 
   new SlashCommandBuilder()
-    .setName('invite')
+    .setName('invites')
     .setDescription('Kelola invite tracker')
     .addSubcommandGroup((group) =>
       group
@@ -284,6 +350,13 @@ const commands = [
             )
             .addChannelOption((opt) =>
               opt.setName('channel').setDescription('Channel log join card')
+            )
+            .addStringOption((opt) =>
+              opt
+                .setName('info')
+                .setDescription(
+                  'Max 5 (pisah koma): member, invite_by, total_invite, total_member, account_age, inviter_rank, invite_code, link_uses'
+                )
             )
             .addStringOption((opt) =>
               opt
@@ -315,6 +388,9 @@ const commands = [
                   { name: 'Triangle (▸)', value: 'triangle' },
                   { name: 'Dot (•)', value: 'dot' }
                 )
+            )
+            .addStringOption((opt) =>
+              opt.setName('pesan').setDescription('Pesan sambutan opsional (support {user}, {server})')
             )
             .addStringOption((opt) =>
               opt.setName('warna').setDescription('Warna hex embed (contoh: #5865F2)')
@@ -372,7 +448,7 @@ client.on(Events.InviteDelete, async (invite) => {
   if (invite.guild) await cacheGuildInvites(invite.guild);
 });
 
-function buildConfigModal(type, existing, fallbackChannelId) {
+function buildConfigModal(type, existing) {
   const isWelcome = type === 'welcome';
   const modal = new ModalBuilder()
     .setCustomId(`modal_${type}_set`)
@@ -416,19 +492,16 @@ function buildConfigModal(type, existing, fallbackChannelId) {
     new ActionRowBuilder().addComponents(colorInput)
   );
 
-  pendingChannelPick.set(`${type}_fallback_${fallbackChannelId}`, fallbackChannelId);
   return modal;
 }
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  // Tombol Open controls di panel musik -> pesan maintenance tag Sew
   if (interaction.isButton() && interaction.customId === 'open_controls_btn') {
     return interaction.reply({
       content: getMaintenanceMessage(),
     });
   }
 
-  // Tombol kontrol musik pada kartu
   if (interaction.isButton() && interaction.customId.startsWith('music_')) {
     const session = musicSessions.get(interaction.guildId);
     if (!session) {
@@ -460,7 +533,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
     });
   }
 
-  // Pilih channel dari dropdown untuk Welcome / Goodbye -> buka Modal
   if (
     interaction.isChannelSelectMenu() &&
     (interaction.customId === 'pick_channel_welcome' ||
@@ -475,11 +547,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         ? store.welcome[interaction.guildId]
         : store.goodbye[interaction.guildId];
 
-    const modal = buildConfigModal(type, existing, selectedChannelId);
+    const modal = buildConfigModal(type, existing);
     return interaction.showModal(modal);
   }
 
-  // Submit Modal Welcome / Goodbye
   if (interaction.isModalSubmit()) {
     if (interaction.customId === 'modal_welcome_set') {
       const pickedId =
@@ -545,25 +616,26 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   if (!interaction.isChatInputCommand()) return;
 
-  // /reactionrole make
+  // /reactionrole make (channel, title, description, emoji, role, warna)
   if (interaction.commandName === 'reactionrole') {
     const sub = interaction.options.getSubcommand();
     if (sub === 'make') {
       const channel = interaction.options.getChannel('channel', true);
-      const pesan = interaction.options.getString('pesan', true);
+      const title = interaction.options.getString('title', true);
+      const rawDesc = interaction.options.getString('description', true);
       const emoji = interaction.options.getString('emoji', true).trim();
       const role = interaction.options.getRole('role', true);
       const color = resolveColor(interaction.options.getString('warna'), '#5865F2');
 
       try {
+        const description = rawDesc.includes('{roles}')
+          ? rawDesc.replaceAll('{roles}', `<@&${role.id}>`)
+          : `${rawDesc} ${emoji} <@&${role.id}>`;
+
         const embed = new EmbedBuilder()
           .setColor(color)
-          .setTitle('ROLE VERIFICATION')
-          .setDescription(
-            pesan.includes('{roles}')
-              ? pesan.replaceAll('{roles}', `<@&${role.id}>`)
-              : `${pesan} ${emoji} <@&${role.id}>`
-          );
+          .setTitle(title)
+          .setDescription(description);
 
         const msg = await channel.send({ embeds: [embed] });
         await msg.react(emoji);
@@ -571,7 +643,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         saveData();
 
         await interaction.reply({
-          content: `Reaction role dibuat di ${channel} (${emoji} → **${role.name}**). Klik lagi emoji untuk melepas role.`,
+          content: `Reaction role dibuat di ${channel} (${emoji} → **${role.name}**).`,
           ephemeral: true,
         });
       } catch (err) {
@@ -688,41 +760,43 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   }
 
-  // /invite tracker status & /invite tracker test
-  if (interaction.commandName === 'invite') {
+  // /invites tracker status & /invites tracker test
+  if (interaction.commandName === 'invites') {
     const group = interaction.options.getSubcommandGroup(false);
     const sub = interaction.options.getSubcommand();
 
     if (group === 'tracker' && sub === 'status') {
-      const state = interaction.options.getString('state', true);
-      const pickedChannel = interaction.options.getChannel('channel');
-      const borderStyle =
-        interaction.options.getString('border') ||
-        store.inviteTracker[interaction.guildId]?.borderStyle ||
-        'diamond';
-      const arrowStyle =
-        interaction.options.getString('arrow') ||
-        store.inviteTracker[interaction.guildId]?.arrowStyle ||
-        'arrow';
-      const color = resolveColor(
-        interaction.options.getString('warna'),
-        store.inviteTracker[interaction.guildId]?.color || '#5865F2'
-      );
-
       const prev = store.inviteTracker[interaction.guildId] || {
         active: false,
         logChannelId: store.welcome[interaction.guildId]?.channelId || interaction.channelId,
+        infoShow: ['member', 'invite_by', 'total_invite', 'total_member'],
+        borderStyle: 'diamond',
+        arrowStyle: 'arrow',
+        greetingMessage: '',
+        color: '#5865F2',
       };
+
+      const state = interaction.options.getString('state', true);
+      const pickedChannel = interaction.options.getChannel('channel');
+      const rawInfo = interaction.options.getString('info');
+      const borderStyle = interaction.options.getString('border') || prev.borderStyle || 'diamond';
+      const arrowStyle = interaction.options.getString('arrow') || prev.arrowStyle || 'arrow';
+      const pesan = interaction.options.getString('pesan');
+      const color = resolveColor(interaction.options.getString('warna'), prev.color || '#5865F2');
 
       const isActive = state === 'active';
       const logChannelId = pickedChannel?.id || prev.logChannelId || interaction.channelId;
+      const infoShow = rawInfo !== null ? parseInfoSelection(rawInfo) : prev.infoShow;
+      const greetingMessage = pesan !== null ? pesan : prev.greetingMessage || '';
 
       store.inviteTracker[interaction.guildId] = {
         active: isActive,
         logChannelId,
-        color,
+        infoShow,
         borderStyle,
         arrowStyle,
+        greetingMessage,
+        color,
       };
       saveData();
 
@@ -731,7 +805,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       return interaction.reply({
-        content: `Invite tracker sekarang **${isActive ? 'active' : 'deactivate'}** (Log channel: <#${logChannelId}>).`,
+        content: `Invite tracker sekarang **${isActive ? 'active' : 'deactivate'}** (Log channel: <#${logChannelId}>, Info: \`${infoShow.join(', ')}\`).`,
         ephemeral: true,
       });
     }
@@ -740,9 +814,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const cfg = store.inviteTracker[interaction.guildId] || {
         active: true,
         logChannelId: store.welcome[interaction.guildId]?.channelId || interaction.channelId,
-        color: '#5865F2',
+        infoShow: ['member', 'invite_by', 'total_invite', 'total_member'],
         borderStyle: 'diamond',
         arrowStyle: 'arrow',
+        greetingMessage: 'Selamat datang {user} di {server}!',
+        color: '#5865F2',
       };
 
       const ch = interaction.guild.channels.cache.get(cfg.logChannelId || interaction.channelId);
@@ -753,17 +829,30 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
       }
 
-      const currentCount =
-        store.inviteCounts[interaction.guildId]?.[interaction.user.id] || 1;
+      const currentCount = store.inviteCounts[interaction.guildId]?.[interaction.user.id] || 1;
+      const cardEmbed = buildInviteCardEmbed(cfg, interaction.member, {
+        inviterId: interaction.user.id,
+        inviterTag: interaction.user.tag,
+        totalInvites: currentCount,
+        inviterRank: getInviterRank(interaction.guild, interaction.user.id),
+        inviteCode: 'TESTCODE',
+        linkUses: currentCount,
+      });
 
-      const cardEmbed = buildInviteCardEmbed(
-        cfg,
-        interaction.member,
-        interaction.user.tag,
-        currentCount
-      );
+      const greetingText = cfg.greetingMessage
+        ? `${interaction.member} • ${applyPlaceholders(
+            cfg.greetingMessage,
+            interaction.member,
+            interaction.user.tag,
+            currentCount
+          )}`
+        : `${interaction.member}`;
 
-      await ch.send({ embeds: [cardEmbed] });
+      await ch.send({
+        content: greetingText,
+        embeds: [cardEmbed],
+      });
+
       return interaction.reply({
         content: `Tes invite tracker card terkirim ke ${ch}.`,
         ephemeral: true,
@@ -937,20 +1026,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
       });
     } catch (err) {
       console.error('Gagal memutar lagu:', err);
-      const isBotBlock = /sign in to confirm you’re not a bot|bot/i.test(err.message || '');
       await interaction.editReply(
-        isBotBlock
-          ? 'Gagal memutar lagu (`Sign in to confirm you’re not a bot` dari YouTube IP cloud). Tambahkan `YOUTUBE_COOKIE` di Variables Railway jika ingin melewati blokir IP server.'
-          : `Gagal memutar lagu (\`${err.message || 'stream error'}\`). Pastikan link/judul valid dan bot punya izin masuk voice channel.`
+        `Gagal memutar lagu (\`${err.message || 'stream error'}\`).`
       );
     }
   }
 });
 
-// Member Join -> Welcome + Invite Tracker
+// Member Join -> Invite Tracker + Welcome
 client.on(Events.GuildMemberAdd, async (member) => {
   let inviterTag = 'Unknown';
+  let inviterId = null;
   let nextCount = 0;
+  let inviteCode = 'Unknown';
+  let linkUses = 0;
+
   const trackerCfg = store.inviteTracker[member.guild.id];
 
   if (trackerCfg?.active) {
@@ -959,33 +1049,59 @@ client.on(Events.GuildMemberAdd, async (member) => {
       const newInvites = await member.guild.invites.fetch();
 
       const usedInvite = newInvites.find(
-        (inv) => (inv.uses || 0) > (oldInvites.get(inv.code) || 0)
+        (inv) => (inv.uses || 0) > (oldInvites.get(inv.code)?.uses || 0)
       );
 
       const updatedMap = new Map();
-      newInvites.forEach((inv) => updatedMap.set(inv.code, inv.uses || 0));
+      newInvites.forEach((inv) =>
+        updatedMap.set(inv.code, {
+          uses: inv.uses || 0,
+          inviter: inv.inviter || null,
+        })
+      );
       inviteCache.set(member.guild.id, updatedMap);
 
-      if (usedInvite?.inviter) {
-        inviterTag = usedInvite.inviter.tag;
-        if (!store.inviteCounts[member.guild.id]) {
-          store.inviteCounts[member.guild.id] = {};
+      if (usedInvite) {
+        inviteCode = usedInvite.code;
+        linkUses = usedInvite.uses || 0;
+        if (usedInvite.inviter) {
+          inviterId = usedInvite.inviter.id;
+          inviterTag = usedInvite.inviter.tag;
+          if (!store.inviteCounts[member.guild.id]) {
+            store.inviteCounts[member.guild.id] = {};
+          }
+          nextCount = (store.inviteCounts[member.guild.id][usedInvite.inviter.id] || 0) + 1;
+          store.inviteCounts[member.guild.id][usedInvite.inviter.id] = nextCount;
+          saveData();
         }
-        nextCount = (store.inviteCounts[member.guild.id][usedInvite.inviter.id] || 0) + 1;
-        store.inviteCounts[member.guild.id][usedInvite.inviter.id] = nextCount;
-        saveData();
       }
 
       if (trackerCfg.logChannelId) {
         const logCh = member.guild.channels.cache.get(trackerCfg.logChannelId);
         if (logCh?.isTextBased()) {
-          const trackerEmbed = buildInviteCardEmbed(
-            trackerCfg,
-            member,
+          const trackerEmbed = buildInviteCardEmbed(trackerCfg, member, {
+            inviterId,
             inviterTag,
-            nextCount
-          );
-          await logCh.send({ embeds: [trackerEmbed] }).catch(console.error);
+            totalInvites: nextCount,
+            inviterRank: inviterId ? getInviterRank(member.guild, inviterId) : 'Unranked',
+            inviteCode,
+            linkUses,
+          });
+
+          const mentions = [
+            `${member}`,
+            inviterId ? `<@${inviterId}>` : null,
+            trackerCfg.greetingMessage
+              ? applyPlaceholders(trackerCfg.greetingMessage, member, inviterTag, nextCount)
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' • ');
+
+          await logCh.send({
+            content: mentions,
+            embeds: [trackerEmbed],
+          }).catch(console.error);
         }
       }
     } catch (err) {
@@ -1061,7 +1177,7 @@ client.on(Events.MessageReactionAdd, async (reaction, user) => {
   }
 });
 
-// Reaction Remove -> Lepas Role saat reaksi dicabut lagi
+// Reaction Remove -> Lepas Role
 client.on(Events.MessageReactionRemove, async (reaction, user) => {
   if (user.bot) return;
   if (reaction.partial) {
