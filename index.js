@@ -275,8 +275,12 @@ function getYtdlAgent() {
   return cookies.length ? ytdl.createAgent(cookies) : undefined;
 }
 
-// Definisi Slash Commands
+// Definisi Slash Commands (deskripsi <= 100 karakter semua)
 const commands = [
+  new SlashCommandBuilder()
+    .setName('ping')
+    .setDescription('Cek latency bot dan API Discord'),
+
   new SlashCommandBuilder()
     .setName('reactionrole')
     .setDescription('Kelola reaction role')
@@ -354,9 +358,7 @@ const commands = [
             .addStringOption((opt) =>
               opt
                 .setName('info')
-                .setDescription(
-                  'Max 5 (pisah koma): member, invite_by, total_invite, total_member, account_age, inviter_rank, invite_code, link_uses'
-                )
+                .setDescription('Max 5 (koma): member,invite_by,total_invite,total_member,account_age,inviter_rank,invite_code')
             )
             .addStringOption((opt) =>
               opt
@@ -390,7 +392,7 @@ const commands = [
                 )
             )
             .addStringOption((opt) =>
-              opt.setName('pesan').setDescription('Pesan sambutan opsional (support {user}, {server})')
+              opt.setName('pesan').setDescription('Pesan sambutan opsional ({user}, {server})')
             )
             .addStringOption((opt) =>
               opt.setName('warna').setDescription('Warna hex embed (contoh: #5865F2)')
@@ -616,7 +618,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   if (!interaction.isChatInputCommand()) return;
 
-  // /reactionrole make (channel, title, description, emoji, role, warna)
+  // /ping -> tampilan seperti screenshot dengan icon & nama server di bawah
+  if (interaction.commandName === 'ping') {
+    const sent = await interaction.reply({
+      content: 'Mengukur latency...',
+      fetchReply: true,
+    });
+
+    const msgLatency = Math.max(0, sent.createdTimestamp - interaction.createdTimestamp);
+    const apiPing = Math.max(0, Math.round(client.ws.ping));
+    const guildName = interaction.guild?.name || client.user.username;
+    const guildIcon = interaction.guild?.iconURL({ extension: 'png', size: 128 });
+
+    const embed = new EmbedBuilder()
+      .setColor('#2B2D31')
+      .setTitle(`${client.user.username}✨`)
+      .setDescription(
+        `\`\`\`\n` +
+          `Message Latency    :${msgLatency}ms\n` +
+          `Api Ping (Websocket) :${apiPing}ms\n` +
+          `\`\`\``
+      )
+      .setFooter({
+        text: guildName,
+        ...(guildIcon ? { iconURL: guildIcon } : {}),
+      });
+
+    return interaction.editReply({
+      content: null,
+      embeds: [embed],
+    });
+  }
+
+  // /reactionrole make
   if (interaction.commandName === 'reactionrole') {
     const sub = interaction.options.getSubcommand();
     if (sub === 'make') {
